@@ -1,190 +1,257 @@
-from flask import Flask, render_template, request, redirect, url_for, session
-from werkzeug.security import generate_password_hash, check_password_hash
+import os
+import re
+import secrets
 import sqlite3
+import uuid
+from datetime import date, datetime
+from functools import wraps
+
+from flask import (
+    Flask,
+    abort,
+    g,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
+from fpdf import FPDF
+from werkzeug.security import check_password_hash, generate_password_hash
+
+DATABASE = os.environ.get("DATABASE_PATH", "users.db")
+GENERATED_DIR = os.environ.get("GENERATED_DIR", "generated")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
+MAX_TITLE_LENGTH = 200
+MAX_CONTENT_LENGTH = 10000
+# Used to keep login timing similar for unknown emails.
+DUMMY_HASH = generate_password_hash("dummy-password-for-timing")
 
 app = Flask(__name__)
-app.secret_key = 'your_secret_key'
 
-# Initialize database
+secret_key = os.environ.get("FLASK_SECRET_KEY")
+if not secret_key:
+    if os.environ.get("FLASK_ENV") == "production":
+        raise RuntimeError("FLASK_SECRET_KEY must be set in production")
+    secret_key = secrets.token_hex(32)
+    app.logger.warning("FLASK_SECRET_KEY not set; using an ephemeral development key")
+app.secret_key = secret_key
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "1") == "1",
+    MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+)
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DATABASE)
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(exception):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
 def init_db():
-    conn = sqlite3.connect('users.db')
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY,
-                    email TEXT UNIQUE,
-                    password TEXT
-                )''')
-    conn.commit()
-    conn.close()
+    conn = sqlite3.connect(DATABASE)
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL
+                )"""
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "email" not in session:
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def check_csrf():
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    expected = session.get("csrf_token")
+    submitted = request.form.get("csrf_token", "")
+    if not expected or not secrets.compare_digest(expected, submitted):
+        abort(400)
+    return None
+
+
+@app.after_request
+def set_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src https://fonts.gstatic.com; img-src 'self' data:",
+    )
+    return response
+
+
+@app.route("/")
+def home():
+    return redirect(url_for("login"))
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        if not EMAIL_RE.match(email) or len(email) > 254:
+            return render_template("signup.html", error="Enter a valid email address."), 400
+        if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+            return (
+                render_template(
+                    "signup.html",
+                    error=f"Password must be between {MIN_PASSWORD_LENGTH} and "
+                    f"{MAX_PASSWORD_LENGTH} characters.",
+                ),
+                400,
+            )
+
+        db = get_db()
+        try:
+            db.execute(
+                "INSERT INTO users (email, password) VALUES (?, ?)",
+                (email, generate_password_hash(password)),
+            )
+            db.commit()
+        except sqlite3.IntegrityError:
+            # Do not reveal whether the email is already registered.
+            pass
+        return redirect(url_for("login"))
+
+    return render_template("signup.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password_input = request.form.get("password", "")
+
+        row = get_db().execute(
+            "SELECT password FROM users WHERE email = ?", (email,)
+        ).fetchone()
+        stored_hash = row[0] if row else DUMMY_HASH
+        if row and check_password_hash(stored_hash, password_input):
+            session.clear()
+            session["email"] = email
+            csrf_token()
+            return redirect(url_for("dashboard"))
+
+        check_password_hash(DUMMY_HASH, password_input)
+        return render_template("login.html", error="Invalid email or password."), 401
+
+    return render_template("login.html")
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    return render_template("dashboard.html", email=session["email"])
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/create_circular", methods=["GET", "POST"])
+@login_required
+def create_circular():
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        date_input = request.form.get("date", "").strip()
+
+        if not title or len(title) > MAX_TITLE_LENGTH:
+            return (
+                render_template(
+                    "create_circular.html", error="Title is required (max 200 characters)."
+                ),
+                400,
+            )
+        if not content or len(content) > MAX_CONTENT_LENGTH:
+            return (
+                render_template(
+                    "create_circular.html", error="Content is required (max 10000 characters)."
+                ),
+                400,
+            )
+        try:
+            circular_date = datetime.strptime(date_input, "%Y-%m-%d").date()
+        except ValueError:
+            return (
+                render_template("create_circular.html", error="Enter a valid date (YYYY-MM-DD)."),
+                400,
+            )
+
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.cell(0, 10, "Circular", new_x="LMARGIN", new_y="NEXT", align="C")
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.multi_cell(0, 10, f"Title: {title}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 12)
+        pdf.multi_cell(
+            0,
+            10,
+            f"Date: {circular_date.isoformat()}\n\n{content}",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+
+        os.makedirs(GENERATED_DIR, exist_ok=True)
+        filename = f"circular_{uuid.uuid4().hex}.pdf"
+        filepath = os.path.join(GENERATED_DIR, filename)
+        pdf.output(filepath)
+
+        return send_file(
+            filepath,
+            as_attachment=True,
+            download_name="circular.pdf",
+            mimetype="application/pdf",
+        )
+
+    return render_template("create_circular.html", today=date.today().isoformat())
+
 
 init_db()
 
-@app.route('/')
-def home():
-    return redirect(url_for('login'))
-
-@app.route('/signup', methods=['GET', 'POST'])
-def signup():
-    if request.method == 'POST':
-        email = request.form['email']
-        password = generate_password_hash(request.form['password'])
-
-        try:
-            conn = sqlite3.connect('users.db')
-            c = conn.cursor()
-            c.execute("INSERT INTO users (email, password) VALUES (?, ?)", (email, password))
-            conn.commit()
-            conn.close()
-            return redirect(url_for('login'))
-        except sqlite3.IntegrityError:
-            return "Email already registered."
-    
-    return render_template('signup.html')
-
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        email = request.form['email']
-        password_input = request.form['password']
-
-        conn = sqlite3.connect('users.db')
-        c = conn.cursor()
-        c.execute("SELECT password FROM users WHERE email=?", (email,))
-        result = c.fetchone()
-        conn.close()
-
-        if result and check_password_hash(result[0], password_input):
-            session['email'] = email
-            return redirect('/dashboard')  # Replace with circular generator page
-        else:
-            return "Invalid email or password."
-    
-    return render_template('login.html')
-
-@app.route('/dashboard')
-def dashboard():
-    if 'email' in session:
-        return render_template('dashboard.html', email=session['email'])
-    else:
-        return redirect(url_for('login'))
-
-
-
-@app.route('/logout')
-def logout():
-    session.pop('email', None)
-    return redirect(url_for('login'))
-from fpdf import FPDF
-import os
-from flask import send_file
-
-@app.route('/create_circular', methods=['GET', 'POST'])
-def create_circular():
-    if 'email' not in session:
-        return redirect(url_for('login'))
-
-    if request.method == 'POST':
-        title = request.form['title']
-        content = request.form['content']
-        date = request.form['date']
-
-        # Generate PDF
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("Arial", 'B', 16)
-        pdf.cell(0, 10, "Circular", ln=True, align='C')
-
-        pdf.set_font("Arial", 'B', 14)
-        pdf.cell(0, 10, f"Title: {title}", ln=True)
-        pdf.set_font("Arial", '', 12)
-        pdf.multi_cell(0, 10, f"Date: {date}\n\n{content}")
-
-        filename = f"circular_{session['email'].split('@')[0]}.pdf"
-        filepath = os.path.join("generated", filename)
-        os.makedirs("generated", exist_ok=True)
-        pdf.output(filepath)
-
-        return send_file(filepath, as_attachment=True)
-
-    return'''
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Create Circular</title>
-    <link href="https://fonts.googleapis.com/css2?family=Roboto&display=swap" rel="stylesheet">
-    <style>
-        body {
-            font-family: 'Roboto', sans-serif;
-            background: #f0f2f5;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-        }
-        .circular-form {
-            background: #ffffff;
-            padding: 30px;
-            border-radius: 12px;
-            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.1);
-            width: 100%;
-            max-width: 500px;
-        }
-        .circular-form h2 {
-            margin-bottom: 20px;
-            text-align: center;
-            color: #333;
-        }
-        .circular-form label {
-            display: block;
-            margin-bottom: 8px;
-            font-weight: 500;
-        }
-        .circular-form input[type="text"],
-        .circular-form input[type="date"],
-        .circular-form textarea {
-            width: 100%;
-            padding: 10px;
-            margin-bottom: 20px;
-            border: 1px solid #ccc;
-            border-radius: 6px;
-            font-size: 14px;
-        }
-        .circular-form input[type="submit"] {
-            background-color: #4CAF50;
-            color: white;
-            padding: 12px 20px;
-            border: none;
-            border-radius: 6px;
-            cursor: pointer;
-            width: 100%;
-            font-size: 16px;
-        }
-        .circular-form input[type="submit"]:hover {
-            background-color: #45a049;
-        }
-    </style>
-</head>
-<body>
-    <div class="circular-form">
-        <h2>Create a Circular</h2>
-        <form method="post">
-            <label for="title">Title:</label>
-            <input type="text" name="title" required>
-
-            <label for="date">Date:</label>
-            <input type="date" name="date" required>
-
-            <label for="content">Content:</label>
-            <textarea name="content" rows="8" required></textarea>
-
-            <input type="submit" value="Generate Circular">
-        </form>
-    </div>
-</body>
-</html>
-'''
-
-
-
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
