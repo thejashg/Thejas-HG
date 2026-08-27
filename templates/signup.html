@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% from "macros.html" import credentials_form %}
+
+{% block title %}Sign Up{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h2>Create an Account</h2>
+    {{ credentials_form("Sign Up") }}
+    <p>Already have an account? <a href="{{ url_for('login') }}">Login here</a></p>
+</div>
+{% endblock %}

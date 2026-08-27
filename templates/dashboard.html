@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block title %}User Dashboard{% endblock %}
+{% block body_class %}page{% endblock %}
+
+{% block navbar %}
+<div class="navbar">Dashboard</div>
+{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h2>Welcome!</h2>
+    <div class="email">{{ email }}</div>
+
+    <a href="{{ url_for('create_circular') }}" class="button">Create Circular</a>
+    <a href="{{ url_for('logout') }}" class="button logout">Logout</a>
+</div>
+{% endblock %}
