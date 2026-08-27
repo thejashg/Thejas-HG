@@ -226,9 +226,15 @@ def create_circular():
         pdf.set_font("Helvetica", "B", 16)
         pdf.cell(0, 10, "Circular", new_x="LMARGIN", new_y="NEXT", align="C")
         pdf.set_font("Helvetica", "B", 14)
-        pdf.multi_cell(0, 10, f"Title: {title}")
+        pdf.multi_cell(0, 10, f"Title: {title}", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 12)
-        pdf.multi_cell(0, 10, f"Date: {circular_date.isoformat()}\n\n{content}")
+        pdf.multi_cell(
+            0,
+            10,
+            f"Date: {circular_date.isoformat()}\n\n{content}",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
 
         os.makedirs(GENERATED_DIR, exist_ok=True)
         filename = f"circular_{uuid.uuid4().hex}.pdf"
