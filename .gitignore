@@ -1,0 +1,8 @@
+users.db
+*.db
+generated/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env

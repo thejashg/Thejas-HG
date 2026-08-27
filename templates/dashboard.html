@@ -65,6 +65,10 @@
         .button.logout:hover {
             background-color: #5a6268;
         }
+
+        .logout-form {
+            display: inline;
+        }
     </style>
 </head>
 <body>
@@ -76,7 +80,10 @@
         <div class="email">{{ email }}</div>
 
         <a href="{{ url_for('create_circular') }}" class="button">Create Circular</a>
-        <a href="{{ url_for('logout') }}" class="button logout">Logout</a>
+        <form method="post" action="{{ url_for('logout') }}" class="logout-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="button logout">Logout</button>
+        </form>
     </div>
 
 </body>
